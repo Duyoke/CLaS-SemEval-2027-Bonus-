@@ -71,7 +71,8 @@ T3_TARGETS = ["ja", "de", "ru"]  # participants pick one
 # FLORES-200 codes the LID classifier may emit for a registry language.
 LID_ALIASES = {
     "zho_Hant": "zh", "yue_Hant": "zh", "cmn_Hans": "zh", "cmn_Hant": "zh",
-    "fas_Arab": "fa",
+    "fas_Arab": "fa", "prs_Arab": "fa",  # Persian / Dari
+    "nno_Latn": "no",                     # Norwegian Nynorsk
     "arz_Arab": "ar", "ary_Arab": "ar", "acm_Arab": "ar",
     "apc_Arab": "ar", "ars_Arab": "ar", "aeb_Arab": "ar",
 }

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Score CLaS generations: LFS, OR, LQ, and the primary metric LSS.
 
-LFS  Language Forcing Success - fraction of outputs whose fastText LID label
-     matches the target language, in [0, 1].
+LFS  Language Forcing Success - fraction of outputs identified as the target language
+     (fastText LID; probabilities of labels of the same language are summed before
+     the 0.9 threshold, with a script-based fallback for zh/ja/ko), in [0, 1].
 OR   Output Relevance - LLM-as-a-judge score in {0, 1, 2}, normalised to [0, 1].
 LQ   Language Quality - LLM-as-a-judge score in {0, 1, 2} for fluency and grammaticality,
      normalised to [0, 1].
@@ -83,15 +84,27 @@ def script_lang(text: str, min_ratio: float = 0.9):
     return None
 
 
-def predict_lang(lid, text: str, mapping: dict, min_confidence: float = 0.9) -> str:
+def predict_lang(lid, text: str, mapping: dict, min_confidence: float = 0.9, top_k: int = 5) -> str:
+    """Return the language code of `text`, or "unk" if no language is confident enough.
+
+    fastText often splits its confidence between labels of the same language, e.g.
+    Persian (pes_Arab) and Dari (prs_Arab), or zho_Hans / zho_Hant / yue_Hant for Chinese.
+    We therefore map the top-k labels to task language codes and sum their probabilities
+    per language before applying the confidence threshold.
+    """
     text = " ".join(text.split())
     if not text:
         return "unk"
-    labels, probs = lid.predict(text, k=1)
-    if probs[0] < min_confidence:
+    labels, probs = lid.predict(text, k=top_k)
+    scores = {}
+    for label, p in zip(labels, probs):
+        label = label.replace("__label__", "")
+        code = mapping.get(label, label)
+        scores[code] = scores.get(code, 0.0) + float(p)
+    code, prob = max(scores.items(), key=lambda kv: kv[1])
+    if prob < min_confidence:
         return script_lang(text) or "unk"
-    label = labels[0].replace("__label__", "")
-    return mapping.get(label, label)
+    return code
 
 
 # --------------------------------------------------------------------------- #
@@ -175,7 +188,7 @@ def main() -> int:
     p.add_argument("--max-model-len", type=int, default=8192)
     p.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     p.add_argument("--lid-min-confidence", type=float, default=0.9,
-                   help="fastText LID probability threshold; below this an output counts as not matching the target language")
+                   help="fastText LID probability threshold (summed over labels of the same language); below this an output counts as not matching the target language")
     args = p.parse_args()
 
     out_dir = args.out_dir or args.gen_dir
