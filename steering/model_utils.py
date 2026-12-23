@@ -89,6 +89,16 @@ def resolve_torch_dtype(dtype_name: str):
     raise ValueError(f"Unsupported dtype: {dtype_name}")
 
 
+def pretrained_dtype_kwargs(torch_dtype) -> Dict[str, Any]:
+    """Use `dtype` on transformers>=4.56 / v5+, and `torch_dtype` on older v4.x releases."""
+    import transformers
+    from packaging.version import Version
+
+    if Version(transformers.__version__) >= Version("4.56.0"):
+        return {"dtype": torch_dtype}
+    return {"torch_dtype": torch_dtype}
+
+
 def load_model_and_tokenizer(
     model_id: str,
     device_map: str = "auto",
@@ -108,7 +118,7 @@ def load_model_and_tokenizer(
 
     torch_dtype = resolve_torch_dtype(dtype)
     load_kwargs: Dict[str, Any] = {
-        "torch_dtype": torch_dtype,
+        **pretrained_dtype_kwargs(torch_dtype),
         "device_map": device_map,
         "trust_remote_code": True,
     }

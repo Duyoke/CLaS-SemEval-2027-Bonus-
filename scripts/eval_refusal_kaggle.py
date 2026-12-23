@@ -93,7 +93,7 @@ def judge_with_transformers(
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 
-    from steering.model_utils import resolve_torch_dtype
+    from steering.model_utils import pretrained_dtype_kwargs, resolve_torch_dtype
 
     msgs, index = _build_judge_messages(files)
     print(f"[judge:transformers] Loading {judge_model} in {dtype} (device_map='auto') for {len(msgs)} items...")
@@ -105,7 +105,7 @@ def judge_with_transformers(
 
     model = AutoModelForCausalLM.from_pretrained(
         judge_model,
-        torch_dtype=resolve_torch_dtype(dtype),
+        **pretrained_dtype_kwargs(resolve_torch_dtype(dtype)),
         device_map="auto",
         trust_remote_code=True,
     )
