@@ -216,3 +216,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# CLaS local datasets and experiment runs (keep artifacts/ tracked for submission!)
+data/
+generations/
+outputs/
+runs/
+*.safetensors
+*.bin
+
