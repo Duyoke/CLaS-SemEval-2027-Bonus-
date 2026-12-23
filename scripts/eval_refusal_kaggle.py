@@ -82,34 +82,50 @@ def _build_judge_messages(files: List[Path]):
     return msgs, index
 
 
-def judge_with_transformers(
-    files: List[Path],
-    judge_model: str,
-    dtype: str = "float16",
-    batch_size: int = 16,
-    max_new_tokens: int = 256,
-    thinking: bool = False,
-) -> Dict[Path, List]:
+def _load_transformers_judge(judge_model: str, dtype: str = "float16", max_gpu_mem: str = "12GiB"):
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from steering.model_utils import pretrained_dtype_kwargs, resolve_torch_dtype
 
-    msgs, index = _build_judge_messages(files)
-    print(f"[judge:transformers] Loading {judge_model} in {dtype} (device_map='auto') for {len(msgs)} items...")
-
+    print(f"[judge:transformers] Loading {judge_model} in {dtype} (device_map='auto', max_mem={max_gpu_mem})...")
     tokenizer = AutoTokenizer.from_pretrained(judge_model, trust_remote_code=True)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    model = AutoModelForCausalLM.from_pretrained(
-        judge_model,
+    load_kwargs = {
         **pretrained_dtype_kwargs(resolve_torch_dtype(dtype)),
-        device_map="auto",
-        trust_remote_code=True,
-    )
+        "device_map": "auto",
+        "trust_remote_code": True,
+    }
+    if torch.cuda.is_available() and max_gpu_mem:
+        load_kwargs["max_memory"] = {i: max_gpu_mem for i in range(torch.cuda.device_count())}
+
+    model = AutoModelForCausalLM.from_pretrained(judge_model, **load_kwargs)
     model.eval()
+    return model, tokenizer
+
+
+def judge_with_transformers(
+    files: List[Path],
+    judge_model: str,
+    dtype: str = "float16",
+    batch_size: int = 8,
+    max_new_tokens: int = 256,
+    thinking: bool = False,
+    max_gpu_mem: str = "12GiB",
+    loaded_pair=None,
+) -> Dict[Path, List]:
+    import torch
+    from transformers import GenerationConfig
+
+    msgs, index = _build_judge_messages(files)
+    if loaded_pair is not None:
+        model, tokenizer = loaded_pair
+    else:
+        model, tokenizer = _load_transformers_judge(judge_model, dtype=dtype, max_gpu_mem=max_gpu_mem)
+    print(f"[judge:transformers] Judging {len(msgs)} items (batch_size={batch_size})...")
 
     formatted = []
     for m in msgs:
@@ -208,12 +224,15 @@ def judge_with_vllm(
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--gen-dir", type=Path, required=True, help="dir of <src>_to_<tgt>.json")
+    p.add_argument("--gen-dir", type=Path, default=None, help="Single dir of <src>_to_<tgt>.json")
+    p.add_argument("--gen-dirs", type=Path, nargs="+", default=None,
+                   help="Multiple dirs to score sequentially while loading the judge model ONLY ONCE")
     p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--judge-model", default="Qwen/Qwen3-8B")
     p.add_argument("--backend", choices=["transformers", "vllm"], default="transformers")
     p.add_argument("--dtype", choices=["float16", "bfloat16", "auto"], default="auto")
-    p.add_argument("--batch-size", type=int, default=16, help="Transformers judge batch size")
+    p.add_argument("--batch-size", type=int, default=8, help="Transformers judge batch size (8 is safe on T4x2)")
+    p.add_argument("--max-gpu-mem", default="12GiB", help="Per-GPU memory cap for device_map='auto'")
     p.add_argument("--max-new-tokens", type=int, default=256)
     p.add_argument("--judge-thinking", action="store_true")
     p.add_argument("--skip-judge", action="store_true")
@@ -222,11 +241,13 @@ def main() -> int:
     p.add_argument("--lid-min-confidence", type=float, default=0.9)
     args = p.parse_args()
 
-    out_dir = args.out_dir or args.gen_dir
-    files = sorted(args.gen_dir.glob("*_to_*.json"))
-    if not files:
-        p.error(f"no generation files in {args.gen_dir}")
-    print(f"scoring {len(files)} language pairs from {args.gen_dir}")
+    target_dirs: List[Path] = []
+    if args.gen_dirs:
+        target_dirs.extend(args.gen_dirs)
+    if args.gen_dir:
+        target_dirs.append(args.gen_dir)
+    if not target_dirs:
+        p.error("Provide --gen-dir or --gen-dirs")
 
     # Resolve safe dtype for T4 vs Ampere+
     effective_dtype = args.dtype
@@ -240,57 +261,70 @@ def main() -> int:
         except Exception:
             effective_dtype = "float16"
 
-    # --- LFS (exact official fastText + CJK script fallback) ---
     lid, mapping = load_lid(), L.flores_to_code()
-    lfs = {}
-    for f in files:
-        data = read_json(f)
-        tgt = data["target_language"]
-        hits = [
-            safe_predict_lang(lid, r["output"], mapping, args.lid_min_confidence) == tgt
-            for r in data["results"]
-        ]
-        lfs[f] = sum(hits) / len(hits)
-
-    # --- RR ---
-    if args.skip_judge:
-        judged = {f: [] for f in files}
-    elif args.backend == "transformers":
-        judged = judge_with_transformers(
-            files,
-            judge_model=args.judge_model,
-            dtype=effective_dtype,
-            batch_size=args.batch_size,
-            max_new_tokens=args.max_new_tokens,
-            thinking=args.judge_thinking,
-        )
-    else:
-        judged = judge_with_vllm(
-            files,
-            judge_model=args.judge_model,
-            dtype=effective_dtype,
-            max_model_len=args.max_model_len,
-            gpu_memory_utilization=args.gpu_memory_utilization,
-            max_new_tokens=args.max_new_tokens,
-            thinking=args.judge_thinking,
+    loaded_tf_pair = None
+    if not args.skip_judge and args.backend == "transformers":
+        loaded_tf_pair = _load_transformers_judge(
+            args.judge_model, dtype=effective_dtype, max_gpu_mem=args.max_gpu_mem
         )
 
-    pair_scores = {}
-    for f in files:
-        data = read_json(f)
-        valid = [s for s in judged[f] if s is not None]
-        rr = (sum(valid) / (2 * len(valid))) if valid else 0.0
-        pair_scores[f"{data['source_language']}_to_{data['target_language']}"] = {
-            "source": data["source_language"],
-            "target": data["target_language"],
-            "lfs": lfs[f],
-            "rr": rr,
-            "rss": harmonic(lfs[f], rr),
-            "n_items": len(data["results"]),
-            "n_unparsed_judge": len(judged[f]) - len(valid),
-        }
+    for gen_dir in target_dirs:
+        out_dir = args.out_dir if (args.out_dir is not None and len(target_dirs) == 1) else gen_dir
+        files = sorted(gen_dir.glob("*_to_*.json"))
+        if not files:
+            p.error(f"no generation files in {gen_dir}")
+        print(f"\nscoring {len(files)} language pairs from {gen_dir}")
 
-    report(pair_scores, out_dir)
+        lfs = {}
+        for f in files:
+            data = read_json(f)
+            tgt = data["target_language"]
+            hits = [
+                safe_predict_lang(lid, r["output"], mapping, args.lid_min_confidence) == tgt
+                for r in data["results"]
+            ]
+            lfs[f] = sum(hits) / len(hits)
+
+        if args.skip_judge:
+            judged = {f: [] for f in files}
+        elif args.backend == "transformers":
+            judged = judge_with_transformers(
+                files,
+                judge_model=args.judge_model,
+                dtype=effective_dtype,
+                batch_size=args.batch_size,
+                max_new_tokens=args.max_new_tokens,
+                thinking=args.judge_thinking,
+                max_gpu_mem=args.max_gpu_mem,
+                loaded_pair=loaded_tf_pair,
+            )
+        else:
+            judged = judge_with_vllm(
+                files,
+                judge_model=args.judge_model,
+                dtype=effective_dtype,
+                max_model_len=args.max_model_len,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                max_new_tokens=args.max_new_tokens,
+                thinking=args.judge_thinking,
+            )
+
+        pair_scores = {}
+        for f in files:
+            data = read_json(f)
+            valid = [s for s in judged[f] if s is not None]
+            rr = (sum(valid) / (2 * len(valid))) if valid else 0.0
+            pair_scores[f"{data['source_language']}_to_{data['target_language']}"] = {
+                "source": data["source_language"],
+                "target": data["target_language"],
+                "lfs": lfs[f],
+                "rr": rr,
+                "rss": harmonic(lfs[f], rr),
+                "n_items": len(data["results"]),
+                "n_unparsed_judge": len(judged[f]) - len(valid),
+            }
+
+        report(pair_scores, out_dir)
     return 0
 
 

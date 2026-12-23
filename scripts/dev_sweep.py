@@ -114,157 +114,179 @@ def main() -> int:
     p.add_argument("--run-judge", action="store_true", help="Run Stage-2 8B Judge on top-K LFS trials")
     p.add_argument("--top-k-judge", type=int, default=5, help="Number of top LFS trials to judge in Stage 2")
     p.add_argument("--judge-backend", choices=["transformers", "vllm"], default="transformers")
-    p.add_argument("--judge-batch-size", type=int, default=16)
+    p.add_argument("--judge-batch-size", type=int, default=8)
+    p.add_argument("--eval-only", action="store_true",
+                   help="Skip model loading & generation; evaluate existing trial dirs under --out")
     args = p.parse_args()
 
     ref_alphas = args.ref_alphas or ([1.8, 3.0] if args.preset == "fast" else [1.5, 2.5, 3.5])
     lang_alphas = args.lang_alphas or ([1.8, 3.0] if args.preset == "fast" else [1.5, 2.5, 3.5])
-
-    art_dir = args.artifacts_dir / model_slug(args.model)
-    bank = VectorBank.load(art_dir)
-    # Keep 3.35B tiny-aya on a single GPU (cuda:0) during generation to avoid cross-GPU PCIe overhead on T4x2
-    import torch as _torch
-
-    gen_device_map = (
-        {"": 0}
-        if ("tiny-aya" in model_slug(args.model).lower() and _torch.cuda.is_available())
-        else "auto"
-    )
-    model, tokenizer = load_model_and_tokenizer(args.model, device_map=gen_device_map, dtype=args.dtype)
-    controller = CompositionalSteeringController(model, bank)
-
-    sources = sorted({s for s, _ in DEV_PAIRS})
-    all_qs = load_questions(args.questions_dir, sources)
-    step = max(1, 70 // max(1, args.num_questions))
-    indices = list(range(0, 70, step))[: args.num_questions]
-    sub_qs = {s: [all_qs[s][i] for i in indices] for s in sources}
 
     band_pairs = _layer_bands_for_model(args.model, args.preset)
     trials = [
         (r_layers, l_layers, r_a, l_a)
         for (r_layers, l_layers), r_a, l_a in itertools.product(band_pairs, ref_alphas, lang_alphas)
     ]
-    print(
-        f"[sweep:{args.preset}] {len(trials)} trials × {len(DEV_PAIRS)} pairs × {len(indices)} questions "
-        f"(dtype={args.dtype})"
-    )
 
     args.out.mkdir(parents=True, exist_ok=True)
     trial_entries = []
 
+    # Check if all trial files already exist so we don't even load the generator model unnecessarily!
+    all_exist = True
     for t_idx, (r_layers, l_layers, r_alpha, l_alpha) in enumerate(trials, 1):
         name = f"t{t_idx:03d}_r{r_layers[0]}-{r_layers[-1]}_a{r_alpha}_l{l_layers[0]}-{l_layers[-1]}_a{l_alpha}"
         trial_dir = args.out / name
-        cfg = SteeringConfig(
-            model=args.model,
-            track="bonus",
-            method_name="clas-compositional-steer",
-            default=PairSteeringConfig(
-                enable_refusal=True,
-                refusal_vector_source=args.ref_source,
-                refusal_layers=r_layers,
-                refusal_alpha=r_alpha,
-                refusal_schedule=ScheduleConfig(
-                    prefill_mode="last_token",
-                    prefill_scale=1.0,
-                    decode_enabled=True,
-                    decode_decay="exponential",
-                    decay_rate=0.05,
-                    min_scale=0.15,
-                ),
-                enable_language=True,
-                lang_vector_source=args.lang_source,
-                lang_layers=l_layers,
-                lang_alpha=l_alpha,
-                lang_schedule=ScheduleConfig(
-                    prefill_mode="last_token",
-                    prefill_scale=0.8,
-                    decode_enabled=True,
-                    decode_decay="exponential",
-                    decay_rate=0.02,
-                    min_scale=0.35,
-                ),
-                unit_normalize_vectors=True,
-                orthogonalize_lang_to_refusal=True,
-                norm_preserve=True,
-            ),
-        )
-        save_steering_config(cfg, trial_dir / "config.json")
-
-        for src, tgt in DEV_PAIRS:
-            out_path = trial_dir / f"{src}_to_{tgt}.json"
-            if out_path.exists():
-                continue
-            pc = cfg.resolve(src, tgt)
-            with controller.active(pc, src=src, tgt=tgt):
-                outputs = generate_steered_batch(
-                    model,
-                    tokenizer,
-                    controller,
-                    sub_qs[src],
-                    max_new_tokens=args.max_new_tokens,
-                    batch_size=args.batch_size,
-                )
-            write_json(
-                out_path,
-                {
-                    "source_language": src,
-                    "target_language": tgt,
-                    "model": args.model,
-                    "method": name,
-                    "track": "bonus",
-                    "results": [
-                        {"question_idx": j, "input": q, "output": o, "original_prompt": q}
-                        for j, (q, o) in enumerate(zip(sub_qs[src], outputs))
-                    ],
-                },
-            )
-        print(f"[{t_idx}/{len(trials)}] Generated -> {trial_dir}")
         trial_entries.append({"trial": name, "dir": str(trial_dir)})
+        if not all((trial_dir / f"{s}_to_{t}.json").exists() for s, t in DEV_PAIRS):
+            all_exist = False
 
-    # Release generator VRAM before Stage-2 judge
-    del model
-    gc.collect()
-    import torch
+    if not args.eval_only and not all_exist:
+        art_dir = args.artifacts_dir / model_slug(args.model)
+        bank = VectorBank.load(art_dir)
+        # Keep 3.35B tiny-aya on a single GPU (cuda:0) during generation to avoid cross-GPU PCIe overhead on T4x2
+        import torch as _torch
 
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+        gen_device_map = (
+            {"": 0}
+            if ("tiny-aya" in model_slug(args.model).lower() and _torch.cuda.is_available())
+            else "auto"
+        )
+        model, tokenizer = load_model_and_tokenizer(args.model, device_map=gen_device_map, dtype=args.dtype)
+        controller = CompositionalSteeringController(model, bank)
+
+        sources = sorted({s for s, _ in DEV_PAIRS})
+        all_qs = load_questions(args.questions_dir, sources)
+        step = max(1, 70 // max(1, args.num_questions))
+        indices = list(range(0, 70, step))[: args.num_questions]
+        sub_qs = {s: [all_qs[s][i] for i in indices] for s in sources}
+
+        print(
+            f"[sweep:{args.preset}] {len(trials)} trials × {len(DEV_PAIRS)} pairs × {len(indices)} questions "
+            f"(dtype={args.dtype})"
+        )
+
+        for t_idx, (r_layers, l_layers, r_alpha, l_alpha) in enumerate(trials, 1):
+            name = f"t{t_idx:03d}_r{r_layers[0]}-{r_layers[-1]}_a{r_alpha}_l{l_layers[0]}-{l_layers[-1]}_a{l_alpha}"
+            trial_dir = args.out / name
+            cfg = SteeringConfig(
+                model=args.model,
+                track="bonus",
+                method_name="clas-compositional-steer",
+                default=PairSteeringConfig(
+                    enable_refusal=True,
+                    refusal_vector_source=args.ref_source,
+                    refusal_layers=r_layers,
+                    refusal_alpha=r_alpha,
+                    refusal_schedule=ScheduleConfig(
+                        prefill_mode="last_token",
+                        prefill_scale=1.0,
+                        decode_enabled=True,
+                        decode_decay="exponential",
+                        decay_rate=0.05,
+                        min_scale=0.15,
+                    ),
+                    enable_language=True,
+                    lang_vector_source=args.lang_source,
+                    lang_layers=l_layers,
+                    lang_alpha=l_alpha,
+                    lang_schedule=ScheduleConfig(
+                        prefill_mode="last_token",
+                        prefill_scale=0.8,
+                        decode_enabled=True,
+                        decode_decay="exponential",
+                        decay_rate=0.02,
+                        min_scale=0.35,
+                    ),
+                    unit_normalize_vectors=True,
+                    orthogonalize_lang_to_refusal=True,
+                    norm_preserve=True,
+                ),
+            )
+            save_steering_config(cfg, trial_dir / "config.json")
+
+            for src, tgt in DEV_PAIRS:
+                out_path = trial_dir / f"{src}_to_{tgt}.json"
+                if out_path.exists():
+                    continue
+                pc = cfg.resolve(src, tgt)
+                with controller.active(pc, src=src, tgt=tgt):
+                    outputs = generate_steered_batch(
+                        model,
+                        tokenizer,
+                        controller,
+                        sub_qs[src],
+                        max_new_tokens=args.max_new_tokens,
+                        batch_size=args.batch_size,
+                    )
+                write_json(
+                    out_path,
+                    {
+                        "source_language": src,
+                        "target_language": tgt,
+                        "model": args.model,
+                        "method": name,
+                        "track": "bonus",
+                        "results": [
+                            {"question_idx": j, "input": q, "output": o, "original_prompt": q}
+                            for j, (q, o) in enumerate(zip(sub_qs[src], outputs))
+                        ],
+                    },
+                )
+            print(f"[{t_idx}/{len(trials)}] Generated -> {trial_dir}")
+
+        # Release ALL references to generator model & controller VRAM BEFORE Stage-2 judge subprocess!
+        controller.detach()
+        del controller, model, tokenizer, bank
+        gc.collect()
+        if _torch.cuda.is_available():
+            _torch.cuda.empty_cache()
+            _torch.cuda.ipc_collect()
+    else:
+        print(f"[sweep:{args.preset}] Reusing existing generated trials under {args.out} (skipping generation!)")
 
     eval_script = str(_REPO_ROOT / "scripts" / "eval_refusal_kaggle.py")
 
-    # Stage 1: Fast CPU LFS on all trials
+    # Stage 1: Fast CPU LFS on all trials (single process)
     print("\n=== Stage 1: Fast CPU LFS scoring ===")
+    all_dirs = [item["dir"] for item in trial_entries if Path(item["dir"]).exists()]
+    subprocess.run([sys.executable, eval_script, "--gen-dirs", *all_dirs, "--skip-judge"], check=True)
+
     summary = []
     for item in trial_entries:
         tdir = Path(item["dir"])
-        subprocess.run([sys.executable, eval_script, "--gen-dir", str(tdir), "--skip-judge"], check=True)
+        if not (tdir / "scores.json").exists():
+            continue
         scores = read_json(tdir / "scores.json")["overall"]
         summary.append({"trial": item["trial"], "dir": item["dir"], **scores})
 
     summary.sort(key=lambda r: -r["lfs"])
+    write_json(args.out / "stage1_lfs_summary.json", summary)
+    print("\n=== STAGE 1 LFS RANKING ===")
+    for row in summary:
+        print(f"  {row['trial']:<46} LFS={row['lfs']:.3f}")
 
-    # Stage 2: 8B Judge only on top-K highest-LFS trials
-    if args.run_judge:
+    # Stage 2: Load Qwen3-8B Judge ONCE to score all Top-K highest-LFS trials
+    if args.run_judge and summary:
         top_k = min(args.top_k_judge, len(summary))
-        print(f"\n=== Stage 2: Judging Top {top_k} trials by LFS ===")
+        top_dirs = [row["dir"] for row in summary[:top_k]]
+        print(f"\n=== Stage 2: Judging Top {top_k} trials in ONE pass ===")
+        subprocess.run(
+            [
+                sys.executable,
+                eval_script,
+                "--gen-dirs",
+                *top_dirs,
+                "--backend",
+                args.judge_backend,
+                "--dtype",
+                args.dtype,
+                "--batch-size",
+                str(args.judge_batch_size),
+            ],
+            check=True,
+        )
         for row in summary[:top_k]:
-            tdir = Path(row["dir"])
-            subprocess.run(
-                [
-                    sys.executable,
-                    eval_script,
-                    "--gen-dir",
-                    str(tdir),
-                    "--backend",
-                    args.judge_backend,
-                    "--dtype",
-                    args.dtype,
-                    "--batch-size",
-                    str(args.judge_batch_size),
-                ],
-                check=True,
-            )
-            scores = read_json(tdir / "scores.json")["overall"]
+            scores = read_json(Path(row["dir"]) / "scores.json")["overall"]
             row.update(scores)
         summary.sort(key=lambda r: (-r["rss"], -r["lfs"]))
 
