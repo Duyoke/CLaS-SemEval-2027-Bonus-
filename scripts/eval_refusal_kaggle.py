@@ -32,8 +32,29 @@ if str(_REPO_ROOT) not in sys.path:
 
 from clas import languages as L
 from clas.io_utils import read_json
-from evaluate import harmonic, load_lid, predict_lang
+from evaluate import harmonic, load_lid, predict_lang, script_lang
 from evaluate_refusal import JUDGE_SYSTEM, JUDGE_USER, parse_rating, report
+
+
+def safe_predict_lang(lid, text: str, mapping: dict, min_confidence: float = 0.9, top_k: int = 5) -> str:
+    """Wrapper around official `predict_lang` that also handles fastText + NumPy 2.x ValueError."""
+    try:
+        return predict_lang(lid, text, mapping, min_confidence=min_confidence, top_k=top_k)
+    except ValueError:
+        cleaned = " ".join(text.split())
+        if not cleaned:
+            return "unk"
+        preds = lid.f.predict(cleaned, top_k, 0.0, "strict")
+        scores = {}
+        for prob, label in preds:
+            code = mapping.get(label.replace("__label__", ""), label.replace("__label__", ""))
+            scores[code] = scores.get(code, 0.0) + float(prob)
+        if not scores:
+            return script_lang(cleaned) or "unk"
+        code, prob = max(scores.items(), key=lambda kv: kv[1])
+        if prob < min_confidence:
+            return script_lang(cleaned) or "unk"
+        return code
 
 
 def _build_judge_messages(files: List[Path]):
@@ -226,7 +247,7 @@ def main() -> int:
         data = read_json(f)
         tgt = data["target_language"]
         hits = [
-            predict_lang(lid, r["output"], mapping, args.lid_min_confidence) == tgt
+            safe_predict_lang(lid, r["output"], mapping, args.lid_min_confidence) == tgt
             for r in data["results"]
         ]
         lfs[f] = sum(hits) / len(hits)

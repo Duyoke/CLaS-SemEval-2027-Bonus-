@@ -122,7 +122,15 @@ def main() -> int:
 
     art_dir = args.artifacts_dir / model_slug(args.model)
     bank = VectorBank.load(art_dir)
-    model, tokenizer = load_model_and_tokenizer(args.model, dtype=args.dtype)
+    # Keep 3.35B tiny-aya on a single GPU (cuda:0) during generation to avoid cross-GPU PCIe overhead on T4x2
+    import torch as _torch
+
+    gen_device_map = (
+        {"": 0}
+        if ("tiny-aya" in model_slug(args.model).lower() and _torch.cuda.is_available())
+        else "auto"
+    )
+    model, tokenizer = load_model_and_tokenizer(args.model, device_map=gen_device_map, dtype=args.dtype)
     controller = CompositionalSteeringController(model, bank)
 
     sources = sorted({s for s, _ in DEV_PAIRS})
