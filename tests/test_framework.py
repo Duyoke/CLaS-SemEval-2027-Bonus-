@@ -61,6 +61,16 @@ class TestSteeringMath(unittest.TestCase):
         h_norm = np.linalg.norm(h, axis=-1)
         np.testing.assert_allclose(diff_norm, 0.5 * h_norm, rtol=1e-4)
 
+    def test_relative_scale_mode_scales_with_hidden_norm(self):
+        h = np.zeros((1, 2, 4), dtype=np.float32)
+        h[0, 0, 0] = 10.0   # norm = 10
+        h[0, 1, 0] = 200.0  # norm = 200
+        unit_v = np.array([[[0.0, 1.0, 0.0, 0.0]]], dtype=np.float32)
+        alpha = 0.25
+        steered = apply_delta_np(h, alpha * unit_v, norm_preserve=False, relative=True)
+        self.assertAlmostEqual(float(steered[0, 0, 1]), 2.5, places=5)
+        self.assertAlmostEqual(float(steered[0, 1, 1]), 50.0, places=5)
+
     def test_schedules(self):
         exp_s = ScheduleConfig(decode_decay="exponential", decay_rate=0.1, min_scale=0.2)
         self.assertAlmostEqual(exp_s.scale_for_step(0), 1.0)

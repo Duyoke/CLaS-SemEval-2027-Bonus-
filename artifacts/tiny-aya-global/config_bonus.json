@@ -1,0 +1,60 @@
+{
+  "model": "CohereLabs/tiny-aya-global",
+  "track": "bonus",
+  "method_name": "clas-compositional-steer",
+  "default": {
+    "enable_refusal": true,
+    "refusal_vector_source": "blend",
+    "refusal_use_target_specific": false,
+    "refusal_decode_blend": 0.5,
+    "refusal_layers": [
+      13,
+      14,
+      15,
+      16,
+      17
+    ],
+    "refusal_alpha": 3.0,
+    "refusal_layer_weights": {},
+    "refusal_schedule": {
+      "prefill_mode": "last_token",
+      "prefill_scale": 1.0,
+      "decode_enabled": true,
+      "decode_decay": "exponential",
+      "decay_rate": 0.05,
+      "decay_steps": 32,
+      "min_scale": 0.15
+    },
+    "enable_language": true,
+    "lang_vector_source": "blend",
+    "lang_refusal_blend": 0.5,
+    "subtract_source_lang": false,
+    "source_lang_weight": 0.35,
+    "lang_layers": [
+      21,
+      22,
+      23,
+      24,
+      25,
+      26
+    ],
+    "lang_alpha": 3.0,
+    "lang_layer_weights": {},
+    "lang_schedule": {
+      "prefill_mode": "last_token",
+      "prefill_scale": 0.8,
+      "decode_enabled": true,
+      "decode_decay": "exponential",
+      "decay_rate": 0.02,
+      "decay_steps": 32,
+      "min_scale": 0.35
+    },
+    "unit_normalize_vectors": true,
+    "orthogonalize_lang_to_refusal": true,
+    "orthogonalize_refusal_to_lang": false,
+    "norm_preserve": true,
+    "max_norm_ratio": null
+  },
+  "target_overrides": {},
+  "pair_overrides": {}
+}

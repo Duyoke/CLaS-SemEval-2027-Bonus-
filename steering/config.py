@@ -87,6 +87,12 @@ class PairSteeringConfig:
         )
     )
 
+    # Strength semantics:
+    #   "absolute": delta = alpha * v (v unit-normalized if unit_normalize_vectors, else raw DiffMean)
+    #   "relative": delta = alpha * ||h_token|| * unit(v)  -> alpha is a fraction of the hidden-state norm,
+    #               which makes strengths comparable across layers and models.
+    scale_mode: str = "absolute"
+
     # Geometric stabilizers
     unit_normalize_vectors: bool = True
     orthogonalize_lang_to_refusal: bool = True

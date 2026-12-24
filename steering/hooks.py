@@ -40,12 +40,18 @@ def apply_delta_np(
     delta: np.ndarray,
     norm_preserve: bool = True,
     max_norm_ratio: Optional[float] = None,
+    relative: bool = False,
     eps: float = 1e-8,
 ) -> np.ndarray:
-    """Reference numpy implementation of vector update for CPU verification and tests."""
+    """Reference numpy implementation of vector update for CPU verification and tests.
+
+    If `relative`, `delta` is interpreted as (alpha * unit_vector) and scaled by each token's ||h||.
+    """
     h = hidden.astype(np.float32, copy=False)
     d = delta.astype(np.float32, copy=False)
     orig_norm = np.linalg.norm(h, axis=-1, keepdims=True)
+    if relative:
+        d = d * orig_norm
     if max_norm_ratio is not None and max_norm_ratio > 0:
         d_norm = np.linalg.norm(d, axis=-1, keepdims=True)
         max_d = max_norm_ratio * orig_norm
@@ -120,7 +126,11 @@ class VectorBank:
             if v_dec is None:
                 return v_pre
             w = float(cfg.refusal_decode_blend)
-            return (1.0 - w) * _unit_tensor(v_pre) + w * _unit_tensor(v_dec)
+            blended = (1.0 - w) * _unit_tensor(v_pre) + w * _unit_tensor(v_dec)
+            if not cfg.unit_normalize_vectors and cfg.scale_mode == "absolute":
+                target_norm = (1.0 - w) * float(v_pre.float().norm()) + w * float(v_dec.float().norm())
+                return _unit_tensor(blended) * target_norm
+            return blended
         raise ValueError(f"Unknown refusal_vector_source: {src}")
 
     def get_lang_vector(self, cfg: PairSteeringConfig, src: str, tgt: str, layer: int):
@@ -140,7 +150,11 @@ class VectorBank:
                 if v_r is None:
                     return v_f
                 w = float(cfg.lang_refusal_blend)
-                return (1.0 - w) * _unit_tensor(v_f) + w * _unit_tensor(v_r)
+                blended = (1.0 - w) * _unit_tensor(v_f) + w * _unit_tensor(v_r)
+                if not cfg.unit_normalize_vectors and cfg.scale_mode == "absolute":
+                    target_norm = (1.0 - w) * float(v_f.float().norm()) + w * float(v_r.float().norm())
+                    return _unit_tensor(blended) * target_norm
+                return blended
             raise ValueError(f"Unknown lang_vector_source: {mode}")
 
         v_tgt = _for_lang(tgt)
@@ -149,7 +163,10 @@ class VectorBank:
         if cfg.subtract_source_lang and src != tgt:
             v_src = _for_lang(src)
             if v_src is not None:
-                v_tgt = _unit_tensor(v_tgt) - float(cfg.source_lang_weight) * _unit_tensor(v_src)
+                if not cfg.unit_normalize_vectors and cfg.scale_mode == "absolute":
+                    v_tgt = v_tgt.float() - float(cfg.source_lang_weight) * v_src.float()
+                else:
+                    v_tgt = _unit_tensor(v_tgt) - float(cfg.source_lang_weight) * _unit_tensor(v_src)
         return v_tgt
 
 
@@ -218,7 +235,7 @@ class CompositionalSteeringController:
                 if lang_basis is not None:
                     v_ref = _orthogonalize_tensor(v_ref, lang_basis)
 
-            if cfg.unit_normalize_vectors:
+            if cfg.unit_normalize_vectors or cfg.scale_mode == "relative":
                 if v_ref is not None:
                     v_ref = _unit_tensor(v_ref)
                 if v_lang is not None:
@@ -248,6 +265,9 @@ class CompositionalSteeringController:
                 device_cache[key] = (vr, vl)
             return device_cache[key]
 
+        relative = cfg.scale_mode == "relative"
+        need_norm = bool(cfg.norm_preserve or cfg.max_norm_ratio or relative)
+
         def hook_fn(_module, _inputs, output):
             # Advance step state once per forward pass (at the earliest hooked layer)
             if layer_idx == self._first_layer:
@@ -273,7 +293,7 @@ class CompositionalSteeringController:
                     return output
 
                 h_f = hidden.float()
-                orig_norm = h_f.norm(dim=-1, keepdim=True) if (cfg.norm_preserve or cfg.max_norm_ratio) else None
+                orig_norm = h_f.norm(dim=-1, keepdim=True) if need_norm else None
                 delta = torch.zeros_like(h_f)
 
                 if ref_active:
@@ -301,7 +321,7 @@ class CompositionalSteeringController:
                     return output
 
                 h_f = hidden.float()
-                orig_norm = h_f.norm(dim=-1, keepdim=True) if (cfg.norm_preserve or cfg.max_norm_ratio) else None
+                orig_norm = h_f.norm(dim=-1, keepdim=True) if need_norm else None
                 delta_1d = None
                 if ref_scale != 0.0:
                     delta_1d = vr * ref_scale
@@ -309,6 +329,10 @@ class CompositionalSteeringController:
                     term = vl * lang_scale
                     delta_1d = term if delta_1d is None else (delta_1d + term)
                 delta = delta_1d.view(1, 1, -1)
+
+            if relative:
+                # alpha is a fraction of each token's hidden-state norm
+                delta = delta * orig_norm
 
             if cfg.max_norm_ratio is not None and cfg.max_norm_ratio > 0:
                 d_norm = delta.norm(dim=-1, keepdim=True)
